@@ -1,0 +1,11 @@
+# Web scraping & PDF rendering
+playwright>=1.56.0
+beautifulsoup4>=4.14.0
+
+# Local LLM & structured output validation
+ollama>=0.6.1
+pydantic>=2.1.0
+
+# Brochure formatting & web UI
+Markdown>=3.7
+streamlit>=1.65.0

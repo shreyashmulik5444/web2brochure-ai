@@ -1,32 +1,32 @@
 {
-  "company_name": "Microsoft",
-  "source_url": "https://www.microsoft.com/en-in",
+  "company_name": "Stripe",
+  "source_url": "https://stripe.com/in",
   "model": "qwen3.5:4b",
   "selected_links": [
     {
       "label": "Company Overview",
-      "url": "https://www.microsoft.com/about",
-      "reason": "Provides a high-level summary of Microsoft's mission, history, and global presence, essential for establishing company context."
+      "url": "https://stripe.com/in/about",
+      "reason": "Provides essential context on Stripe's mission, history, and leadership to establish credibility for potential clients."
     },
     {
       "label": "Core Products & Services",
-      "url": "https://www.microsoft.com/en-in/microsoft-products-and-apps",
-      "reason": "Serves as the central hub showcasing the full portfolio including Windows, Office, Azure, and Surface, ideal for highlighting key offerings."
+      "url": "https://stripe.com/in/products",
+      "reason": "Offers a comprehensive catalog of payment processing, billing, and infrastructure tools, serving as the primary showcase of capabilities."
     },
     {
       "label": "Enterprise Solutions",
-      "url": "https://www.microsoft.com/en-in/microsoft-365/business",
-      "reason": "Focuses specifically on business-grade tools like Microsoft 365, demonstrating enterprise capabilities and B2B value propositions."
+      "url": "https://stripe.com/in/enterprise",
+      "reason": "Highlights advanced features and dedicated support for large-scale organizations, addressing a key segment of the target market."
     },
     {
-      "label": "Innovation & AI",
-      "url": "https://www.microsoft.com/en-in/ai?icid=DSM_Footer_AI",
-      "reason": "Highlights Microsoft's strategic focus on Artificial Intelligence and Copilot, a critical differentiator for modern tech companies."
+      "label": "Impact & Sustainability",
+      "url": "https://stripe.com/in/climate",
+      "reason": "Demonstrates corporate social responsibility and environmental initiatives, appealing to modern businesses prioritizing ESG goals."
     },
     {
-      "label": "Investors & Impact",
-      "url": "https://www.microsoft.com/investor/default.aspx",
-      "reason": "Offers financial data and corporate responsibility insights, catering to stakeholders interested in business performance and ESG goals."
+      "label": "Contact Information",
+      "url": "https://stripe.com/in/contact/sales",
+      "reason": "Provides a direct channel for sales inquiries, facilitating the conversion of interested prospects into customers."
     }
   ]
 }
