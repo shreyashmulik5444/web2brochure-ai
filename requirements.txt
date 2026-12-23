@@ -6,6 +6,11 @@ beautifulsoup4>=4.14.0
 ollama>=0.6.1
 pydantic>=2.1.0
 
+# API backend & HTTP client
+fastapi
+uvicorn
+httpx
+
 # Brochure formatting & web UI
 Markdown>=3.7
 streamlit>=1.65.0

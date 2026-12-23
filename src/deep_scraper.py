@@ -39,7 +39,7 @@ def clean_and_trim(text: str | None, max_chars: int) -> str:
             continue
         normalized = line.lower()
         if normalized == prev_normalized:
-            continue  # drop repeated UI labels/headers
+            continue
         cleaned_lines.append(line)
         prev_normalized = normalized
 
@@ -47,7 +47,6 @@ def clean_and_trim(text: str | None, max_chars: int) -> str:
     if len(joined) <= max_chars:
         return joined
 
-    # Cut cleanly at the last newline or space before max_chars
     cut = joined.rfind("\n", 0, max_chars)
     if cut < int(max_chars * 0.7):
         cut = joined.rfind(" ", 0, max_chars)
@@ -57,116 +56,112 @@ def clean_and_trim(text: str | None, max_chars: int) -> str:
     return joined[:cut].rstrip() + "\n...[truncated]"
 
 
+def _page_record(
+    item: dict,
+    status: str,
+    *,
+    final_url: str | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    text: str = "",
+    error: str | None = None,
+) -> dict:
+    """Build a consistent result dict for each scraped sub-page."""
+    return {
+        "label": (item.get("label") or item.get("url") or "Page").strip(),
+        "url": (item.get("url") or "").strip(),
+        "final_url": final_url,
+        "reason": (item.get("reason") or "").strip(),
+        "title": title,
+        "description": description,
+        "text": text,
+        "char_count": len(text),
+        "status": status,
+        "error": error,
+    }
+
+
+async def _scrape_one(
+    browser,
+    idx: int,
+    total: int,
+    item: dict,
+    on_progress: Callable[[int, int, str, str], None] | None,
+) -> dict:
+    """Scrape a single sub-page inside the shared browser."""
+    label = (item.get("label") or item.get("url") or "Page").strip()
+    url = (item.get("url") or "").strip()
+
+    if on_progress:
+        on_progress(idx, total, label, "scraping")
+
+    if not url:
+        return _page_record(item, "failed", error="Missing URL")
+
+    try:
+        scraped = await scrape_website(url, browser=browser)
+        cleaned_text = clean_and_trim(scraped.get("text"), MAX_SUBPAGE_CHARS)
+        is_ok = len(cleaned_text) >= MIN_USEFUL_CHARS
+        status = "ok" if is_ok else "empty"
+        error_msg = None if is_ok else "Insufficient readable text extracted"
+
+        if on_progress:
+            on_progress(idx, total, label, status)
+
+        return _page_record(
+            item,
+            status,
+            final_url=scraped.get("url"),
+            title=scraped.get("title"),
+            description=scraped.get("description"),
+            text=cleaned_text,
+            error=error_msg,
+        )
+    except Exception as exc:
+        if on_progress:
+            on_progress(idx, total, label, "failed")
+        return _page_record(item, "failed", error=str(exc))
+
+
 async def deep_scrape(
     company_data: dict,
     selected_links_data: dict,
     on_progress: Callable[[int, int, str, str], None] | None = None,
 ) -> dict:
-    """Scrape all selected sub-pages using a single shared Chromium instance."""
+    """Scrape all selected sub-pages concurrently in one shared Chromium browser."""
     links = (selected_links_data.get("selected_links") or [])[:MAX_SELECTED_LINKS]
     pages: list[dict] = []
-    succeeded = 0
-    failed = 0
 
     if links:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             try:
                 total = len(links)
-                for idx, item in enumerate(links, start=1):
-                    label = (item.get("label") or item.get("url") or "Page").strip()
-                    url = (item.get("url") or "").strip()
-                    reason = (item.get("reason") or "").strip()
-
-                    if on_progress:
-                        on_progress(idx, total, label, "scraping")
-
-                    if not url:
-                        failed += 1
-                        pages.append(
-                            {
-                                "label": label,
-                                "url": url,
-                                "final_url": None,
-                                "reason": reason,
-                                "title": None,
-                                "description": None,
-                                "text": "",
-                                "char_count": 0,
-                                "status": "failed",
-                                "error": "Missing URL",
-                            }
+                pages = list(
+                    await asyncio.gather(
+                        *(
+                            _scrape_one(browser, idx, total, item, on_progress)
+                            for idx, item in enumerate(links, start=1)
                         )
-                        continue
-
-                    try:
-                        scraped = await scrape_website(url, browser=browser)
-                        cleaned_text = clean_and_trim(
-                            scraped.get("text"), MAX_SUBPAGE_CHARS
-                        )
-
-                        if len(cleaned_text) < MIN_USEFUL_CHARS:
-                            failed += 1
-                            status = "empty"
-                            error_msg = "Insufficient readable text extracted"
-                        else:
-                            succeeded += 1
-                            status = "ok"
-                            error_msg = None
-
-                        pages.append(
-                            {
-                                "label": label,
-                                "url": url,
-                                "final_url": scraped.get("url"),
-                                "reason": reason,
-                                "title": scraped.get("title"),
-                                "description": scraped.get("description"),
-                                "text": cleaned_text,
-                                "char_count": len(cleaned_text),
-                                "status": status,
-                                "error": error_msg,
-                            }
-                        )
-
-                        if on_progress:
-                            on_progress(idx, total, label, status)
-
-                    except Exception as exc:
-                        failed += 1
-                        pages.append(
-                            {
-                                "label": label,
-                                "url": url,
-                                "final_url": None,
-                                "reason": reason,
-                                "title": None,
-                                "description": None,
-                                "text": "",
-                                "char_count": 0,
-                                "status": "failed",
-                                "error": str(exc),
-                            }
-                        )
-                        if on_progress:
-                            on_progress(idx, total, label, "failed")
+                    )
+                )
             finally:
                 await browser.close()
 
-    homepage_text = clean_and_trim(company_data.get("text"), MAX_HOMEPAGE_CHARS)
+    succeeded = sum(1 for page in pages if page["status"] == "ok")
 
     return {
         "url": company_data.get("url"),
         "company_name": company_data.get("company_name"),
         "title": company_data.get("title"),
         "description": company_data.get("description"),
-        "homepage_text": homepage_text,
+        "homepage_text": clean_and_trim(company_data.get("text"), MAX_HOMEPAGE_CHARS),
         "selected_links": links,
         "pages": pages,
         "scrape_summary": {
             "requested": len(links),
             "succeeded": succeeded,
-            "failed": failed,
+            "failed": len(pages) - succeeded,
         },
     }
 
@@ -183,18 +178,15 @@ def run(on_progress: Callable[[int, int, str, str], None] | None = None) -> dict
         )
 
     ensure_directories()
-    with open(COMPANY_JSON_PATH, "r", encoding="utf-8") as f:
-        company_data = json.load(f)
-    with open(SELECTED_LINKS_PATH, "r", encoding="utf-8") as f:
-        selected_links_data = json.load(f)
+    company_data = json.loads(COMPANY_JSON_PATH.read_text(encoding="utf-8"))
+    selected_links_data = json.loads(SELECTED_LINKS_PATH.read_text(encoding="utf-8"))
 
     result = asyncio.run(
         deep_scrape(company_data, selected_links_data, on_progress=on_progress)
     )
-
-    with open(ENRICHED_DATA_PATH, "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=2, ensure_ascii=False)
-
+    ENRICHED_DATA_PATH.write_text(
+        json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
     return result
 
 
