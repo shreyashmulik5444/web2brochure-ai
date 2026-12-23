@@ -1,384 +1,206 @@
-"""Web2Brochure AI - Streamlit UI with live progress and one-click exports."""
-import asyncio
-import json
+"""Web2Brochure AI - Streamlit frontend powered strictly by the FastAPI backend."""
 import re
-import sys
 import time
-from pathlib import Path
 
+import httpx
 import streamlit as st
 
-from config import (
-    BROCHURE_HTML_PATH,
-    BROCHURE_MD_PATH,
-    BROCHURE_MODEL,
-    BROCHURE_PDF_PATH,
-    COMPANY_JSON_PATH,
-    ENRICHED_DATA_PATH,
-    LINK_SELECTOR_MODEL,
-    MAX_SELECTED_LINKS,
-    OLLAMA_NUM_CTX,
-    SELECTED_LINKS_PATH,
-    ensure_directories,
-)
-from src.brochure_generator import generate_brochure
-from src.deep_scraper import deep_scrape
-from src.exporter import build_html_document, render_pdf_async
-from src.link_selector import select_links
-from src.scraper import scrape_website, validate_url
+from config import API_BASE_URL
 
 
-def _run_async(coro):
-    """Run Playwright coroutines safely inside Streamlit, including on Windows."""
-    if sys.platform == "win32" and hasattr(asyncio, "Runner"):
-        with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
-            return runner.run(coro)
-    if sys.platform == "win32":
-        loop = asyncio.ProactorEventLoop()
+def _api(method: str, path: str, **kwargs):
+    resp = httpx.request(method, f"{API_BASE_URL}{path}", timeout=20.0, **kwargs)
+    resp.raise_for_status()
+    return resp.json() if resp.content else None
+
+
+def _api_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
         try:
-            return loop.run_until_complete(coro)
-        finally:
-            loop.close()
-    return asyncio.run(coro)
-
-
-def _write_json(path: Path, payload: dict) -> None:
-    """Save intermediate pipeline artifacts as formatted UTF-8 JSON."""
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
+            return exc.response.json().get("detail", exc.response.text)
+        except ValueError:
+            return exc.response.text
+    if isinstance(exc, httpx.RequestError):
+        return f"Cannot reach backend at {API_BASE_URL}. Start it with: uvicorn api:app --reload"
+    return str(exc)
 
 
 def _slugify(name: str) -> str:
-    """Build a safe filename stem for downloaded brochures."""
-    slug = re.sub(r"[^a-zA-Z0-9]+", "_", name.strip().lower()).strip("_")
-    return slug or "company"
+    return re.sub(r"[^a-zA-Z0-9]+", "_", name.strip().lower()).strip("_") or "company"
 
 
 def _render_html_preview(html_doc: str, height: int = 780) -> None:
-    """Render the styled brochure inside an isolated iframe."""
     if hasattr(st, "iframe"):
         st.iframe(html_doc, height=height, alt="Styled company brochure preview")
     else:
         st.components.v1.html(html_doc, height=height, scrolling=True)
 
 
-def _load_existing_result() -> dict | None:
-    """Load the most recent brochure from disk if outputs already exist."""
-    if not (BROCHURE_MD_PATH.exists() and BROCHURE_HTML_PATH.exists()):
-        return None
-
-    try:
-        md_text = BROCHURE_MD_PATH.read_text(encoding="utf-8")
-        html_doc = BROCHURE_HTML_PATH.read_text(encoding="utf-8")
-    except OSError:
-        return None
-
-    pdf_bytes = BROCHURE_PDF_PATH.read_bytes() if BROCHURE_PDF_PATH.exists() else None
-    enriched = {}
-    if ENRICHED_DATA_PATH.exists():
-        try:
-            enriched = json.loads(ENRICHED_DATA_PATH.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            enriched = {}
-
-    return {
-        "company_name": enriched.get("company_name") or "Company Brochure",
-        "source_url": enriched.get("url") or "",
-        "markdown": md_text,
-        "html": html_doc,
-        "pdf_bytes": pdf_bytes,
-        "selected_links": enriched.get("selected_links") or [],
-        "pages": enriched.get("pages") or [],
-        "scrape_summary": enriched.get("scrape_summary") or {},
-        "generation_stats": {},
-        "total_duration_s": None,
-        "from_disk": True,
-    }
+def _load_job(job_id: str) -> tuple[dict, bytes | None]:
+    job = _api("GET", f"/api/v1/brochures/{job_id}", params={"include_content": True})
+    pdf_bytes = None
+    if job.get("status") == "completed" and job.get("download_url"):
+        resp = httpx.get(f"{API_BASE_URL}{job['download_url']}", timeout=20.0)
+        resp.raise_for_status()
+        pdf_bytes = resp.content
+    return job, pdf_bytes
 
 
-def _execute_pipeline(url: str, create_pdf: bool) -> dict:
-    """Run Steps 1 -> 5 with live Streamlit status updates and token streaming."""
-    ensure_directories()
-    normalized_url = validate_url(url)
-    started_at = time.perf_counter()
-
-    stream_box = st.empty()
-
-    with st.status("Running Web2Brochure pipeline...", expanded=True) as status:
-        try:
-            # Step 1: Scrape homepage
-            t0 = time.perf_counter()
-            st.write(f"**1/5** Scraping homepage: `{normalized_url}`")
-            company_data = _run_async(scrape_website(normalized_url))
-            _write_json(COMPANY_JSON_PATH, company_data)
-            link_count = len(
-                company_data.get("link_items") or company_data.get("footer_links") or []
-            )
-            st.write(
-                f"Done in {time.perf_counter() - t0:.1f}s — discovered **{link_count}** links."
-            )
-
-            # Step 2: Select essential brochure links
-            t0 = time.perf_counter()
-            st.write(f"**2/5** Selecting essential links with `{LINK_SELECTOR_MODEL}`...")
-            selected_links_data = select_links(company_data)
-            _write_json(SELECTED_LINKS_PATH, selected_links_data)
-            chosen = selected_links_data.get("selected_links") or []
-            st.write(
-                f"Done in {time.perf_counter() - t0:.1f}s — selected **{len(chosen)}** key pages."
-            )
-
-            # Step 3: Deep-scrape selected sub-pages
-            t0 = time.perf_counter()
-            st.write("**3/5** Deep-scraping selected sub-pages...")
-            progress_line = st.empty()
-
-            def _on_scrape_progress(idx: int, total: int, label: str, state: str) -> None:
-                if state == "scraping":
-                    progress_line.caption(f"[{idx}/{total}] Scraping **{label}**...")
-                else:
-                    progress_line.caption(
-                        f"[{idx}/{total}] `{state.upper()}` — {label}"
-                    )
-
-            enriched_data = _run_async(
-                deep_scrape(
-                    company_data,
-                    selected_links_data,
-                    on_progress=_on_scrape_progress,
-                )
-            )
-            progress_line.empty()
-            _write_json(ENRICHED_DATA_PATH, enriched_data)
-            summary = enriched_data["scrape_summary"]
-            st.write(
-                f"Done in {time.perf_counter() - t0:.1f}s — "
-                f"**{summary['succeeded']}/{summary['requested']}** sub-pages scraped."
-            )
-
-            # Step 4: Generate brochure with live token streaming
-            t0 = time.perf_counter()
-            st.write(f"**4/5** Writing brochure with `{BROCHURE_MODEL}` (streaming below)...")
-            streamed_parts: list[str] = []
-
-            def _on_chunk(piece: str) -> None:
-                streamed_parts.append(piece)
-                stream_box.markdown("".join(streamed_parts) + " ▌")
-
-            brochure_result = generate_brochure(enriched_data, on_chunk=_on_chunk)
-            BROCHURE_MD_PATH.write_text(
-                brochure_result["markdown"].rstrip() + "\n", encoding="utf-8"
-            )
-            stats = brochure_result["stats"]
-            st.write(
-                f"Done in {time.perf_counter() - t0:.1f}s — "
-                f"**{stats['output_tokens']}** tokens ({stats['tokens_per_sec']} tok/s)."
-            )
-
-            # Step 5: Export styled HTML and optional PDF
-            t0 = time.perf_counter()
-            export_label = "HTML & PDF" if create_pdf else "HTML"
-            st.write(f"**5/5** Exporting styled {export_label}...")
-            title, html_doc = build_html_document(
-                brochure_result["markdown"],
-                company_name=brochure_result["company_name"],
-                source_url=enriched_data.get("url"),
-            )
-            BROCHURE_HTML_PATH.write_text(html_doc, encoding="utf-8")
-
-            pdf_bytes = None
-            if create_pdf:
-                _run_async(render_pdf_async(html_doc, BROCHURE_PDF_PATH, title))
-                pdf_bytes = BROCHURE_PDF_PATH.read_bytes()
-
-            st.write(f"Done in {time.perf_counter() - t0:.1f}s.")
-            total_s = round(time.perf_counter() - started_at, 1)
-            status.update(
-                label=f"Brochure ready for {title} ({total_s}s)",
-                state="complete",
-                expanded=False,
-            )
-        except Exception:
-            stream_box.empty()
-            status.update(label="Pipeline failed", state="error", expanded=True)
-            raise
-
-    stream_box.empty()
-    return {
-        "company_name": title,
-        "source_url": enriched_data.get("url") or normalized_url,
-        "markdown": brochure_result["markdown"],
-        "html": html_doc,
-        "pdf_bytes": pdf_bytes,
-        "selected_links": chosen,
-        "pages": enriched_data.get("pages") or [],
-        "scrape_summary": summary,
-        "generation_stats": stats,
-        "total_duration_s": total_s,
-        "from_disk": False,
-    }
+def _poll_job(job_id: str) -> dict:
+    bar = st.progress(0, text="Queued...")
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        job = _api("GET", f"/api/v1/brochures/{job_id}", params={"include_content": False})
+        pct = max(0, min(100, int(job.get("progress_pct") or 0)))
+        step = job.get("current_step") or job["status"]
+        bar.progress(pct, text=f"{step} ({pct}%)")
+        if job["status"] in ("completed", "failed"):
+            bar.empty()
+            return job
+        time.sleep(1.5)
+    bar.empty()
+    raise TimeoutError("Timed out waiting for job. Check Recent Brochures in the sidebar.")
 
 
-def _render_result(result: dict) -> None:
-    """Display metrics, download buttons, and tabbed previews for a generated brochure."""
+def _render_result(job: dict, pdf_bytes: bytes | None) -> None:
     st.divider()
-    header_col, note_col = st.columns([3, 1])
-    with header_col:
-        st.subheader(result["company_name"])
-        if result["source_url"]:
-            st.caption(f"Source: {result['source_url']}")
-    with note_col:
-        if result.get("from_disk"):
-            st.caption("Loaded from last run")
+    title = job.get("company_name") or job.get("url") or "Company Brochure"
+    st.subheader(title)
+    st.caption(f"Source: {job.get('url', '')}  |  Job ID: `{job['id'][:8]}`")
 
-    summary = result.get("scrape_summary") or {}
-    stats = result.get("generation_stats") or {}
+    if job.get("status") == "failed":
+        st.error(f"Generation failed: {job.get('error_message') or 'Unknown error'}")
+        return
+    if job.get("status") != "completed":
+        st.info(f"Status: **{job.get('status')}** — {job.get('current_step') or ''}")
+        return
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Selected Links", len(result.get("selected_links") or []))
-    if summary:
-        m2.metric("Pages Scraped", f"{summary.get('succeeded', 0)}/{summary.get('requested', 0)}")
-    else:
-        m2.metric("Pages Scraped", "—")
-    m3.metric(
-        "Tokens / Sec",
-        f"{stats['tokens_per_sec']}" if stats.get("tokens_per_sec") else "—",
+    m1.metric("Selected Links", job.get("selected_links_count", 0))
+    m2.metric(
+        "Pages Scraped",
+        f"{job.get('pages_succeeded', 0)}/{job.get('pages_requested', 0)}"
+        if job.get("pages_requested")
+        else "—",
     )
+    m3.metric("Tokens / Sec", f"{job['tokens_per_sec']}" if job.get("tokens_per_sec") else "—")
     m4.metric(
         "Total Time",
-        f"{result['total_duration_s']}s" if result.get("total_duration_s") is not None else "—",
+        f"{job['total_duration_s']}s" if job.get("total_duration_s") is not None else "—",
     )
 
-    stem = _slugify(result["company_name"])
-    dl_pdf, dl_html, dl_md = st.columns(3)
-    with dl_pdf:
-        st.download_button(
-            label="Download PDF",
-            data=result["pdf_bytes"] or b"",
-            file_name=f"{stem}_brochure.pdf",
-            mime="application/pdf",
-            type="primary",
-            disabled=result["pdf_bytes"] is None,
-            width="stretch",
-        )
-    with dl_html:
-        st.download_button(
-            label="Download HTML",
-            data=result["html"].encode("utf-8"),
-            file_name=f"{stem}_brochure.html",
-            mime="text/html",
-            width="stretch",
-        )
-    with dl_md:
-        st.download_button(
-            label="Download Markdown",
-            data=result["markdown"].encode("utf-8"),
-            file_name=f"{stem}_brochure.md",
-            mime="text/markdown",
-            width="stretch",
-        )
-
-    if result["pdf_bytes"] is None:
-        st.caption("PDF export was skipped for this run. Enable 'Export PDF' in the sidebar to generate one.")
-
-    tab_preview, tab_md, tab_sources = st.tabs(
-        ["Styled Brochure", "Markdown", "Selected Links & Sources"]
+    st.download_button(
+        label="Download PDF",
+        data=pdf_bytes or b"",
+        file_name=f"{_slugify(title)}_brochure.pdf",
+        mime="application/pdf",
+        type="primary",
+        disabled=pdf_bytes is None,
+        width="stretch",
     )
 
+    tab_preview, tab_links = st.tabs(["Styled Brochure", "Selected Links"])
     with tab_preview:
-        _render_html_preview(result["html"], height=780)
-
-    with tab_md:
-        st.markdown(result["markdown"])
-        with st.expander("Raw Markdown"):
-            st.code(result["markdown"], language="markdown")
-
-    with tab_sources:
-        pages = result.get("pages") or []
-        links = result.get("selected_links") or []
-        if not links and not pages:
-            st.info("No sub-page details recorded for this run.")
-        elif pages:
-            for idx, page in enumerate(pages, start=1):
-                badge = "OK" if page.get("status") == "ok" else page.get("status", "failed").upper()
-                url_text = page.get("final_url") or page.get("url") or ""
-                with st.expander(f"{idx}. {page.get('label', 'Page')} — {badge}"):
-                    if url_text:
-                        st.markdown(f"**URL:** [{url_text}]({url_text})")
-                    if page.get("reason"):
-                        st.write(f"**Why selected:** {page['reason']}")
-                    if page.get("error"):
-                        st.warning(page["error"])
-                    else:
-                        st.caption(f"Extracted {page.get('char_count', 0):,} characters")
+        if job.get("html"):
+            _render_html_preview(job["html"], height=780)
         else:
-            for idx, link in enumerate(links, start=1):
-                st.markdown(f"**{idx}. [{link.get('label', 'Link')}]({link.get('url', '')})**")
-                if link.get("reason"):
-                    st.caption(link["reason"])
+            st.info("No preview available for this job.")
+
+    with tab_links:
+        links = job.get("selected_links") or []
+        if not links:
+            st.info("No selected links recorded for this job.")
+        for idx, link in enumerate(links, start=1):
+            st.markdown(f"**{idx}. [{link.get('label', 'Link')}]({link.get('url', '')})**")
+            if link.get("reason"):
+                st.caption(link["reason"])
 
 
 def main() -> None:
-    st.set_page_config(
-        page_title="Web2Brochure AI",
-        page_icon="📘",
-        layout="wide",
-    )
-
+    st.set_page_config(page_title="Web2Brochure AI", page_icon="📘", layout="wide")
     st.title("Web2Brochure AI")
-    st.caption(
-        "Enter any company URL to scrape key pages, select essential links with a local "
-        "Ollama model, and export a polished company brochure."
-    )
+    st.caption("Enter any company URL to scrape key pages, generate a brochure, and download the PDF.")
+
+    health, jobs = None, []
+    try:
+        health = _api("GET", "/health")
+        jobs = _api("GET", "/api/v1/brochures", params={"limit": 15})
+    except Exception as exc:
+        st.sidebar.error(_api_error(exc))
+
+    if "current_job" not in st.session_state:
+        st.session_state["current_job"] = None
+        st.session_state["current_pdf"] = None
+        latest_done = next((j for j in jobs if j["status"] == "completed"), None)
+        if latest_done:
+            try:
+                job, pdf = _load_job(latest_done["id"])
+                st.session_state["current_job"] = job
+                st.session_state["current_pdf"] = pdf
+            except Exception:
+                pass
 
     with st.sidebar:
-        st.header("Settings")
-        create_pdf = st.toggle(
-            "Export PDF",
-            value=True,
-            help="Render an A4 print-ready PDF via Playwright Chromium.",
-        )
+        st.header("Backend Status")
+        if health:
+            st.success(f"Online  |  DB: `{health.get('database', '?')}`")
+        st.caption(f"`{API_BASE_URL}`")
+
         st.divider()
-        st.subheader("Active Config")
-        st.markdown(
-            f"- **Link selector:** `{LINK_SELECTOR_MODEL}`\n"
-            f"- **Brochure writer:** `{BROCHURE_MODEL}`\n"
-            f"- **Context window:** `{OLLAMA_NUM_CTX}`\n"
-            f"- **Max sub-pages:** `{MAX_SELECTED_LINKS}`"
-        )
-        st.caption("Edit `config.py` or set environment variables to swap models.")
+        st.subheader("Recent Brochures")
+        if not jobs:
+            st.caption("No jobs yet.")
+        for j in jobs:
+            raw_label = j.get("company_name") or re.sub(r"^https?://(www\.)?", "", j["url"])
+            label = f"{raw_label[:22]} ({j['status']})"
+            col_open, col_del = st.columns([4, 1])
+            if col_open.button(label, key=f"open_{j['id']}", width="stretch"):
+                try:
+                    job, pdf = _load_job(j["id"])
+                    st.session_state["current_job"] = job
+                    st.session_state["current_pdf"] = pdf
+                    st.rerun()
+                except Exception as exc:
+                    st.error(_api_error(exc))
+            can_delete = j["status"] in ("completed", "failed")
+            if col_del.button("X", key=f"del_{j['id']}", disabled=not can_delete, help="Delete job"):
+                try:
+                    _api("DELETE", f"/api/v1/brochures/{j['id']}")
+                    if st.session_state["current_job"] and st.session_state["current_job"]["id"] == j["id"]:
+                        st.session_state["current_job"] = None
+                        st.session_state["current_pdf"] = None
+                    st.rerun()
+                except Exception as exc:
+                    st.error(_api_error(exc))
 
     with st.form("brochure_form"):
         col_input, col_btn = st.columns([4, 1])
-        with col_input:
-            url_input = st.text_input(
-                "Company website URL",
-                placeholder="https://www.microsoft.com/en-in",
-                label_visibility="collapsed",
-            )
-        with col_btn:
-            submitted = st.form_submit_button(
-                "Generate Brochure",
-                type="primary",
-                width="stretch",
-            )
-
-    if "last_result" not in st.session_state:
-        st.session_state["last_result"] = _load_existing_result()
+        url_input = col_input.text_input(
+            "Company website URL",
+            placeholder="https://www.microsoft.com/en-in",
+            label_visibility="collapsed",
+        )
+        submitted = col_btn.form_submit_button("Generate Brochure", type="primary", width="stretch")
 
     if submitted:
         if not url_input.strip():
             st.warning("Please enter a website URL first.")
         else:
             try:
-                st.session_state["last_result"] = _execute_pipeline(
-                    url_input, create_pdf=create_pdf
-                )
+                created = _api("POST", "/api/v1/brochures", json={"url": url_input.strip()})
+                finished = _poll_job(created["id"])
+                if finished["status"] == "completed":
+                    job, pdf = _load_job(finished["id"])
+                else:
+                    job, pdf = finished, None
+                st.session_state["current_job"] = job
+                st.session_state["current_pdf"] = pdf
+                st.rerun()
             except Exception as exc:
-                st.error(f"Could not generate brochure: {exc}")
+                st.error(_api_error(exc))
 
-    if st.session_state.get("last_result"):
-        _render_result(st.session_state["last_result"])
+    if st.session_state.get("current_job"):
+        _render_result(st.session_state["current_job"], st.session_state.get("current_pdf"))
 
 
 if __name__ == "__main__":
